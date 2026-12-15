@@ -121,6 +121,7 @@ Sources/HyprMac/
   ShortcutStore.swift     app shortcut model and storage
   ShortcutsWindow.swift   App Shortcuts settings window (SwiftUI)
   DockHider.swift         hides the Dock while running
+  LaunchAtLogin.swift     registers the login item
   AX.swift                Accessibility and private API helpers
 build.sh                  builds and signs build/HyprMac.app
 ```
