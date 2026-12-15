@@ -315,7 +315,14 @@ final class WindowManager {
             let alive: Bool
             if candidates[w.id] == nil {
                 alive = false  // closed (or the app quit)
-            } else if w.app?.isHidden == true || w.savedPosition != nil || w.hiddenWhileMinimized || isShown(w.id) {
+            } else if w.app?.isHidden == true {
+                // A hidden app's windows leave their workspace. Some apps (Beeper, Discord and other
+                // Electron apps) hide themselves on ⌘W, which looks exactly like ⌘H. When the app
+                // comes back, its windows are adopted into the current workspace like new ones.
+                // Put a parked window back on screen first, or it would reappear off-screen.
+                show(w)
+                alive = false
+            } else if w.savedPosition != nil || w.hiddenWhileMinimized || isShown(w.id) {
                 alive = true
             } else {
                 alive = w.isMinimized  // otherwise it was ordered out (e.g. a settings window "closed" by hiding it)

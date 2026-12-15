@@ -30,6 +30,7 @@ Hyprland-style workspaces for macOS. HyprMac is a small menu bar app that groups
 
 - A workspace is deleted as soon as you leave it while it is empty. Only the active workspace can ever be empty.
 - New windows open in the active workspace.
+- **Hidden apps leave their workspace.** When an app is hidden, its windows are taken out of their workspace. That happens with ⌘H, and also when apps such as Beeper or Discord hide themselves on ⌘W. When the app comes back, its windows open in the workspace you're on.
 - If something else focuses a window in another workspace, HyprMac switches to that workspace. That includes a Dock click, a notification or `open`. You can turn this off with **Follow focus** in the menu.
 - Workspaces are named `1`, `2`, … by position until you rename them.
 - **The Dock is hidden while HyprMac runs.** HyprMac turns on Dock auto-hide with a very long delay, so the Dock never appears, and restores your own Dock settings when you quit. You can turn this off with **Hide Dock while HyprMac runs** in the menu.
@@ -103,7 +104,7 @@ defaults delete local.hyprmac
 - Workspaces are global: switching changes every monitor at once.
 - Native fullscreen windows live in their own Space and can't be moved, so they stay visible even outside their workspace. ⌘Tab still works from inside and outside them.
 - Only windows of regular (Dock) apps are managed.
-- Some apps (mostly Electron apps) close a window with ⌘W by hiding it. HyprMac may keep counting that window in its workspace. As a workaround, give the app a shortcut with **New window / relaunch** turned on.
+- ⌘H no longer keeps an app's windows in their workspace: an unhidden app comes back in the current workspace. This is the price of handling apps that hide themselves on ⌘W.
 - HyprMac uses a few private macOS APIs that are common among window managers: getting a window's ID from its Accessibility element, finding which Spaces a window is on, and turning off the native ⌘Tab. A future macOS update could break them.
 - The app isn't notarized. Build it yourself with `build.sh`.
 
