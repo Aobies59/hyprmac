@@ -55,7 +55,7 @@ Open **App Shortcuts…** from the menu bar to bind apps to your own keys:
 - **Add App…** lets you pick any app. Click its shortcut field and press the keys. Every shortcut has to include ⌥, and ⌃, ⇧ and ⌘ are optional. HyprMac's own keys (⌥Tab, ⌥N, ⌥H, ⌥L, ⌥,) can't be used.
 - With **New window / relaunch** off, the shortcut opens or focuses the app the same way clicking it in the Dock does.
 - With it on:
-  - If the app has a *New Window* menu item, HyprMac uses it, so a fresh window opens in the current workspace.
+  - If the app has a menu item that opens a new window, HyprMac uses it, so a fresh window opens in the current workspace. That covers *New Window* and its translations, and items like Finder's *New Finder Window*. Private or incognito windows are only used if nothing else matches.
   - Otherwise, HyprMac closes the app's windows and reopens it in the current workspace. The app isn't quit.
 
 Shortcuts are saved and kept between launches.

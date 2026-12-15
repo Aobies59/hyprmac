@@ -511,23 +511,48 @@ extension WindowManager {
         }
     }
 
-    /// Presses File ▸ New Window (or its translation) if the app has one.
+    /// Presses the app's "New Window" menu item (or its translation) if it has one.
+    /// Exact "New Window…" titles win; otherwise any item naming both "new" and "window", such as
+    /// Finder's "New Finder Window". Private / incognito windows are only used as a last resort.
     private func pressNewWindowMenuItem(pid: pid_t) -> Bool {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
         guard let bar = AX.element(app, kAXMenuBarAttribute) else { return false }
-        let titles = ["new window", "nueva ventana", "nouvelle fenêtre", "neues fenster",
-                      "nuova finestra", "nova janela", "nieuw venster", "nowe okno"]
+        // (word for "new", word for "window") per language; the exact phrase is "new window" order.
+        let pairs: [(String, String)] = [
+            ("new", "window"), ("nueva", "ventana"), ("nuevo", "ventana"), ("nouvelle", "fenêtre"),
+            ("neues", "fenster"), ("neue", "fenster"), ("nuova", "finestra"), ("nova", "janela"),
+            ("nieuw", "venster"), ("nowe", "okno"), ("ny", "vindu"), ("nytt", "fönster"),
+            ("nyt", "vindue"), ("uusi", "ikkuna"),
+        ]
+        let avoid = ["private", "privada", "privée", "privates", "privata", "incognito", "incógnito"]
+
+        func score(_ raw: String) -> Int {
+            let t = raw.lowercased()
+            let words = t.split(whereSeparator: { !$0.isLetter }).map(String.init)
+            for (n, w) in pairs {
+                if t.hasPrefix("\(n) \(w)") && !avoid.contains(where: t.contains) { return 3 }
+            }
+            for (n, w) in pairs where words.contains(n) && words.contains(where: { $0.hasPrefix(w) }) {
+                return avoid.contains(where: t.contains) ? 1 : 2
+            }
+            return 0
+        }
+
+        var best: (score: Int, item: AXUIElement)?
         for top in AX.children(bar) {
             for menu in AX.children(top) {
                 for item in AX.children(menu) {
-                    guard let t = AX.string(item, kAXTitleAttribute)?.lowercased(),
-                          titles.contains(where: { t.hasPrefix($0) }),
-                          AX.bool(item, kAXEnabledAttribute) != false else { continue }
-                    return AX.press(item)
+                    guard let t = AX.string(item, kAXTitleAttribute), !t.isEmpty,
+                          AX.bool(item, kAXEnabledAttribute) != false,
+                          AX.children(item).isEmpty else { continue }  // skip submenus
+                    let s = score(t)
+                    if s > (best?.score ?? 0) { best = (s, item) }
+                    if s == 3 { return AX.press(item) }
                 }
             }
         }
+        if let best { return AX.press(best.item) }
         return false
     }
 }
