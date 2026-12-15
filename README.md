@@ -128,4 +128,6 @@ build.sh                  builds and signs build/HyprMac.app
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[PolyForm Noncommercial 1.0.0](LICENSE.md). You can use, modify and share HyprMac for any noncommercial purpose, including personal use, study, hobby projects, research, and use by charities, schools and government bodies. Commercial use isn't allowed.
+
+Required Notice: Copyright 2026 Aobies59 (https://github.com/Aobies59/hyprmac)
