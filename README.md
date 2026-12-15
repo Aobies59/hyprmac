@@ -68,7 +68,7 @@ cd hyprmac
 open build/HyprMac.app
 ```
 
-To start it automatically, move `build/HyprMac.app` to `/Applications` and add it under System Settings → General → Login Items.
+HyprMac adds itself as a login item, so it starts automatically when you log in. Turn this off with **Launch at login** in its menu. The login item points to the app where it was when it registered. If you move the app, for example into `/Applications`, open it once from its new location.
 
 The first launch asks for **Accessibility** permission (System Settings → Privacy & Security → Accessibility). HyprMac starts managing windows as soon as you grant it.
 
@@ -77,8 +77,9 @@ The first launch asks for **Accessibility** permission (System Settings → Priv
 ## Uninstall / reset
 
 1. Quit HyprMac from its menu. That puts every window back on screen and restores the Dock and ⌘Tab.
-2. Delete the app.
-3. Optionally remove its data:
+2. Turn off **Launch at login** in the menu before you quit, or remove HyprMac in System Settings → General → Login Items.
+3. Delete the app.
+4. Optionally remove its data:
 
 ```bash
 rm -rf ~/Library/Application\ Support/HyprMac

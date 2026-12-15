@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wm.onChange = { [weak self] in self?.updateStatusTitle() }
 
         installSignalHandlers()
+        LaunchAtLogin.sync()
 
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         if AXIsProcessTrustedWithOptions(opts) {
@@ -98,6 +99,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             dock.target = self
             dock.state = DockHider.enabled ? .on : .off
             menu.addItem(dock)
+            let login = NSMenuItem(title: "Launch at login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+            login.target = self
+            login.state = LaunchAtLogin.enabled ? .on : .off
+            menu.addItem(login)
             menu.addItem(.separator())
             for line in ["⌘Tab  Switch window", "⌥Tab  Switch workspace (recent order, hold ⌥)", "⌥,  Rename workspace", "⌥L / ⌥H  Step through recent workspaces", "⌥⇧L / ⌥⇧H  Move window to a recent workspace", "⌥N  New empty workspace", "⌥⇧N  New workspace with focused window"] {
                 let item = NSMenuItem(title: line, action: nil, keyEquivalent: "")
@@ -122,6 +127,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func renameFromMenu() { renameWorkspace() }
     @objc private func openShortcuts() { shortcutsWindow.show() }
     @objc private func toggleFollow() { wm.followFocus.toggle() }
+
+    @objc private func toggleLaunchAtLogin() { LaunchAtLogin.enabled.toggle() }
 
     @objc private func toggleDock() {
         DockHider.enabled.toggle()
