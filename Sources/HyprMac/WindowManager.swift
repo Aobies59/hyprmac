@@ -1,0 +1,543 @@
+import AppKit
+import ApplicationServices
+
+final class ManagedWindow {
+    let id: CGWindowID
+    let pid: pid_t
+    let element: AXUIElement
+    let bundleID: String?
+    /// Where the window was before we parked it off-screen. Non-nil means "hidden by us".
+    var savedPosition: CGPoint?
+    var hiddenWhileMinimized = false
+
+    init(id: CGWindowID, pid: pid_t, element: AXUIElement) {
+        self.id = id
+        self.pid = pid
+        self.element = element
+        self.bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+    }
+
+    var app: NSRunningApplication? { NSRunningApplication(processIdentifier: pid) }
+    var title: String { AX.string(element, kAXTitleAttribute) ?? "" }
+    var appName: String { app?.localizedName ?? "" }
+    var isMinimized: Bool { AX.bool(element, kAXMinimizedAttribute) ?? false }
+    var document: String? { AX.string(element, kAXDocumentAttribute) }
+}
+
+final class Workspace {
+    var windows: [CGWindowID] = []
+    /// User-given name; nil means "use the position number".
+    var name: String?
+
+    init(name: String? = nil) { self.name = name }
+}
+
+/// Hyprland-style workspaces on top of a single macOS Space.
+///
+/// Windows that are not in the active workspace are parked in the bottom-right
+/// corner of the screen (the same trick AeroSpace uses): it is instant, needs no
+/// SIP changes and does not fight with macOS Spaces.
+final class WindowManager {
+    var workspaces: [Workspace] = [Workspace()]
+    var currentIndex = 0
+    private(set) var windows: [CGWindowID: ManagedWindow] = [:]
+    /// Most-recently-focused first.
+    private var mru: [CGWindowID] = []
+    /// Workspaces, most recently visited first.
+    private var wsRecency: [Workspace] = []
+
+    private var observers: [pid_t: AXObserver] = [:]
+    var suppressFollowUntil = Date.distantPast
+    private var timer: Timer?
+
+    // Session restore (see Session.swift)
+    /// When non-nil, refresh() collects new windows here instead of placing them.
+    var collectNew: [ManagedWindow]?
+    /// Saved windows not found yet, with the workspace they belong to.
+    var pending: [PendingWindow] = []
+    /// Late-arriving windows are matched against `pending` until this moment.
+    var restoreDeadline = Date.distantPast
+    var lastSavedSession: Data?
+    var saveScheduled = false
+
+    var onChange: (() -> Void)?
+
+    var followFocus: Bool {
+        get { UserDefaults.standard.object(forKey: "followFocus") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "followFocus") }
+    }
+
+    var current: Workspace { workspaces[currentIndex] }
+
+    // MARK: - Lifecycle
+
+    func start() {
+        recoverFromCrash()
+        restoreSession()
+        if let front = NSWorkspace.shared.frontmostApplication, let id = focusedWindowID(of: front.processIdentifier) {
+            touch(id)
+        }
+        for app in NSWorkspace.shared.runningApplications { observe(app) }
+
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            // AX is usually not ready the instant an app launches.
+            for delay in [0.5, 1.5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    self?.observe(app)
+                    self?.refresh()
+                }
+            }
+        }
+        nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self.observers[app.processIdentifier] = nil
+            for w in self.windows.values where w.pid == app.processIdentifier { self.forget(w.id) }
+            self.pruneEmpty()
+            self.changed()
+        }
+        nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.focusChanged(pid: app.processIdentifier)
+        }
+
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.refresh() }
+    }
+
+    /// Puts every window back on screen. Called on quit.
+    func showAll() {
+        saveSession()
+        for w in windows.values { show(w) }
+        try? FileManager.default.removeItem(at: Self.stateURL)
+    }
+
+    // MARK: - Public actions
+
+    func name(of ws: Workspace) -> String {
+        if let n = ws.name { return n }
+        return String((workspaces.firstIndex { $0 === ws } ?? 0) + 1)
+    }
+
+    var currentName: String { name(of: current) }
+
+    /// An empty or whitespace-only name resets to the default number.
+    func renameCurrent(_ newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        current.name = trimmed.isEmpty ? nil : trimmed
+        changed()
+    }
+
+    func switchTo(_ ws: Workspace) { activate(ws) }
+
+    /// Gives focus back to the current workspace (e.g. after the rename popup closes).
+    func refocusCurrent() {
+        if let id = mru.first(where: { current.windows.contains($0) }) ?? current.windows.first, let w = windows[id] {
+            focus(w)
+        }
+    }
+
+    /// Workspaces most-recently-visited first (the current one is always first).
+    func workspacesByRecency() -> [Workspace] {
+        let recent = wsRecency.filter { ws in workspaces.contains { $0 === ws } && ws !== current }
+        let rest = workspaces.filter { ws in ws !== current && !recent.contains { $0 === ws } }
+        return [current] + recent + rest
+    }
+
+    /// The focused window, if it belongs to the active workspace.
+    func focusedWindowInCurrent() -> CGWindowID? {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let id = focusedWindowID(of: front.processIdentifier),
+              current.windows.contains(id) else { return nil }
+        return id
+    }
+
+    /// ⌥⇧L / ⌥⇧H: carry a window to another workspace and follow it there.
+    func moveWindow(_ id: CGWindowID, to target: Workspace) {
+        guard target !== current, current.windows.contains(id),
+              workspaces.contains(where: { $0 === target }) else { return }
+        current.windows.removeAll { $0 == id }
+        target.windows.append(id)
+        touch(id)
+        activate(target)  // the old workspace is deleted here if the move left it empty
+    }
+
+    func switchTo(index: Int) {
+        guard workspaces.indices.contains(index) else { return }
+        activate(workspaces[index])
+    }
+
+    /// Opt+N / Opt+Shift+N
+    func newWorkspace(takingFocusedWindow: Bool) {
+        refresh()
+        var moving: CGWindowID?
+        if takingFocusedWindow,
+           let front = NSWorkspace.shared.frontmostApplication,
+           let id = focusedWindowID(of: front.processIdentifier),
+           current.windows.contains(id) {
+            moving = id
+        }
+        // A new empty workspace while the current one is already empty is pointless.
+        if moving == nil && current.windows.isEmpty { return }
+
+        let ws = Workspace()
+        workspaces.insert(ws, at: currentIndex + 1)
+        if let id = moving {
+            current.windows.removeAll { $0 == id }
+            ws.windows.append(id)
+            touch(id)
+        }
+        activate(ws, force: true)
+    }
+
+    /// Windows of the active workspace, most recently used first (for Cmd+Tab).
+    func windowsForSwitcher() -> [ManagedWindow] {
+        refresh()
+        let ids = current.windows
+        let ordered = mru.filter { ids.contains($0) } + ids.filter { !mru.contains($0) }
+        return ordered.compactMap { windows[$0] }
+    }
+
+    func focus(_ w: ManagedWindow) {
+        if let app = w.app, app.isHidden { app.unhide() }
+        if w.isMinimized { AX.set(w.element, kAXMinimizedAttribute, false) }
+        let appEl = AXUIElementCreateApplication(w.pid)
+        AX.set(appEl, kAXFrontmostAttribute, true)
+        AX.set(w.element, kAXMainAttribute, true)
+        AXUIElementPerformAction(w.element, kAXRaiseAction as CFString)
+        w.app?.activate(options: [])
+        touch(w.id)
+    }
+
+    // MARK: - Core
+
+    func activate(_ target: Workspace, force: Bool = false) {
+        guard force || target !== current, let idx = workspaces.firstIndex(where: { $0 === target }) else { return }
+        suppressFollowUntil = Date().addingTimeInterval(0.5)
+
+        for id in target.windows { if let w = windows[id] { show(w) } }
+        for ws in workspaces where ws !== target {
+            for id in ws.windows { if let w = windows[id] { hide(w) } }
+        }
+        currentIndex = idx
+        wsRecency.removeAll { $0 === target }
+        wsRecency.insert(target, at: 0)
+        pruneEmpty()
+        persist()
+
+        if let id = mru.first(where: { target.windows.contains($0) }) ?? target.windows.first, let w = windows[id] {
+            focus(w)
+        } else {
+            // Empty workspace: take focus ourselves so keystrokes don't land in a hidden window.
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        changed()
+    }
+
+    /// Invariant: only the active workspace may be empty.
+    private func pruneEmpty() {
+        let cur = current
+        workspaces.removeAll { $0 !== cur && $0.windows.isEmpty }
+        wsRecency.removeAll { ws in !workspaces.contains { $0 === ws } }
+        currentIndex = workspaces.firstIndex { $0 === cur } ?? 0
+    }
+
+    func hide(_ w: ManagedWindow) {
+        guard w.savedPosition == nil, !w.hiddenWhileMinimized else { return }
+        // Native fullscreen windows live in their own Space and can't be moved.
+        if AX.bool(w.element, "AXFullScreen") == true { return }
+        if w.isMinimized {
+            w.hiddenWhileMinimized = true
+            return
+        }
+        guard let pos = AX.position(w.element) else { return }
+        w.savedPosition = pos
+        AX.setPosition(w.element, Self.parkingPoint())
+    }
+
+    private func show(_ w: ManagedWindow) {
+        w.hiddenWhileMinimized = false
+        guard let pos = w.savedPosition else { return }
+        AX.setPosition(w.element, pos)
+        w.savedPosition = nil
+    }
+
+    /// Bottom-right corner of the right-most display (in AX / top-left coordinates).
+    private static func parkingPoint() -> CGPoint {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+        let rect = ids.map { CGDisplayBounds($0) }.max { $0.maxX < $1.maxX } ?? CGDisplayBounds(CGMainDisplayID())
+        return CGPoint(x: rect.maxX - 1, y: rect.maxY - 1)
+    }
+
+    // MARK: - Window discovery
+
+    func refresh() {
+        let me = getpid()
+        let candidates = Self.normalWindowIDs()
+        // A window is "real" if it sits on some Space (the current one, another desktop, or a
+        // fullscreen app's Space). Ordered-out windows, like the invisible ones that background
+        // apps such as BetterTouchTool keep around, are on no Space at all.
+        //
+        // Some apps (Beeper and other Electron apps) "close" a window with ⌘W by ordering it out:
+        // it then still belongs to the visible Space but isn't drawn. So a window counts as shown
+        // if it is drawn on screen, or if it lives only on Spaces that aren't visible right now
+        // (another desktop, a fullscreen app's Space).
+        let visibleSpaces = Spaces.visibleSpaces()
+        let isShown: (CGWindowID) -> Bool = { id in
+            guard let onScreen = candidates[id] else { return false }
+            if onScreen { return true }
+            let spaces = Spaces.spaces(of: id)
+            return !spaces.isEmpty && spaces.isDisjoint(with: visibleSpaces)
+        }
+
+        // 1. Adopt new windows. AX only lists windows on the *current* Space, so this pass can
+        //    discover windows but must never be used to decide that a window is gone.
+        for app in NSWorkspace.shared.runningApplications
+        where app.activationPolicy == .regular && app.processIdentifier != me && !app.isHidden {
+            let pid = app.processIdentifier
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.25)
+            for el in AX.windows(ofApp: appEl) ?? [] {
+                guard let id = AX.windowID(el), windows[id] == nil else { continue }
+                guard isShown(id) || AX.bool(el, kAXMinimizedAttribute) == true, AX.isManageable(el) else { continue }
+                let w = ManagedWindow(id: id, pid: pid, element: el)
+                windows[id] = w
+                if collectNew != nil { collectNew!.append(w) } else { place(w) }
+            }
+        }
+
+        // 2. Drop windows that are really gone, asking the window server (which sees all Spaces).
+        var removed = false
+        for w in Array(windows.values) {
+            let alive: Bool
+            if candidates[w.id] == nil {
+                alive = false  // closed (or the app quit)
+            } else if w.app?.isHidden == true || w.savedPosition != nil || w.hiddenWhileMinimized || isShown(w.id) {
+                alive = true
+            } else {
+                alive = w.isMinimized  // otherwise it was ordered out (e.g. a settings window "closed" by hiding it)
+            }
+            if !alive {
+                forget(w.id)
+                removed = true
+            }
+        }
+        if removed { pruneEmpty() }
+        changed()
+    }
+
+    /// Normal-level, not fully transparent windows on any Space, mapped to "currently drawn on screen".
+    private static func normalWindowIDs() -> [CGWindowID: Bool] {
+        guard let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return [:] }
+        var ids: [CGWindowID: Bool] = [:]
+        for w in info {
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+                  let id = w[kCGWindowNumber as String] as? Int else { continue }
+            ids[CGWindowID(id)] = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
+        }
+        return ids
+    }
+
+    func forget(_ id: CGWindowID) {
+        windows[id] = nil
+        mru.removeAll { $0 == id }
+        for ws in workspaces { ws.windows.removeAll { $0 == id } }
+    }
+
+    private func touch(_ id: CGWindowID) {
+        mru.removeAll { $0 == id }
+        mru.insert(id, at: 0)
+    }
+
+    func focusedWindowID(of pid: pid_t) -> CGWindowID? {
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
+        guard let win = AX.element(appEl, kAXFocusedWindowAttribute) else { return nil }
+        return AX.windowID(win)
+    }
+
+    private func workspace(of id: CGWindowID) -> Workspace? {
+        workspaces.first { $0.windows.contains(id) }
+    }
+
+    // MARK: - Focus tracking
+
+    fileprivate func focusChanged(pid: pid_t) {
+        guard pid != getpid() else { return }
+        guard let id = focusedWindowID(of: pid) else { return }
+        if windows[id] == nil { refresh() }
+        guard windows[id] != nil else { return }
+        touch(id)
+
+        // Something outside our control focused a window in another workspace
+        // (Dock click, notification, `open` command...): follow it there.
+        if Date() > suppressFollowUntil, followFocus,
+           let ws = workspace(of: id), ws !== current {
+            activate(ws)
+        }
+    }
+
+    fileprivate func windowCreated() {
+        refresh()
+    }
+
+    private func observe(_ app: NSRunningApplication) {
+        let pid = app.processIdentifier
+        guard app.activationPolicy == .regular, pid != getpid(), observers[pid] == nil else { return }
+        var observer: AXObserver?
+        guard AXObserverCreate(pid, axCallback, &observer) == .success, let observer else { return }
+        let appEl = AXUIElementCreateApplication(pid)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        var ok = false
+        for n in [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification] {
+            if AXObserverAddNotification(observer, appEl, n as CFString, refcon) == .success { ok = true }
+        }
+        guard ok else { return }  // app not ready yet; we'll retry on the next launch callback
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        observers[pid] = observer
+    }
+
+    func changed() {
+        onChange?()
+        scheduleSave()
+    }
+
+    // MARK: - Crash safety
+
+    private static var stateURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("HyprMac", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("hidden-windows.json")
+    }
+
+    /// Remembers where hidden windows belong, so a crash never strands them off-screen.
+    private func persist() {
+        var dict: [String: [Double]] = [:]
+        for w in windows.values {
+            if let p = w.savedPosition { dict[String(w.id)] = [p.x, p.y] }
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: dict) {
+            try? data.write(to: Self.stateURL)
+        }
+    }
+
+    private func recoverFromCrash() {
+        guard let data = try? Data(contentsOf: Self.stateURL),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: [Double]], !dict.isEmpty else { return }
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            let appEl = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appEl, 0.25)
+            for el in AX.windows(ofApp: appEl) ?? [] {
+                if let id = AX.windowID(el), let p = dict[String(id)], p.count == 2 {
+                    AX.setPosition(el, CGPoint(x: p[0], y: p[1]))
+                }
+            }
+        }
+        try? FileManager.default.removeItem(at: Self.stateURL)
+    }
+}
+
+// MARK: - App shortcuts
+
+extension WindowManager {
+    /// Runs a user app shortcut. Plain: open/activate the app like the Dock does.
+    /// "New window / relaunch": use the app's "New Window" menu item if it has one, otherwise close
+    /// its windows and reopen it (the process keeps running); either way the window lands here.
+    func launch(_ shortcut: AppShortcut) {
+        let url = shortcut.appURL
+        let running = NSWorkspace.shared.runningApplications.first {
+            $0.bundleURL?.standardizedFileURL.path == url.standardizedFileURL.path
+        }
+        guard shortcut.forceNew, let running else {
+            openApp(url)
+            return
+        }
+        let pid = running.processIdentifier
+        let before = Set(windows.values.filter { $0.pid == pid }.map(\.id))
+
+        if pressNewWindowMenuItem(pid: pid) {
+            suppressFollowUntil = Date().addingTimeInterval(1.5)
+            focusNewWindow(of: pid, excluding: before)
+            return
+        }
+
+        // No "New Window": close every window of the app and reopen it in this workspace.
+        for w in windows.values where w.pid == pid {
+            show(w)          // put parked windows back first so nothing is stranded off-screen
+            forget(w.id)     // so the reopened window is adopted into the current workspace
+            if let close = AX.element(w.element, kAXCloseButtonAttribute) { _ = AX.press(close) }
+        }
+        pruneEmpty()
+        persist()
+        changed()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else { return }
+            self.suppressFollowUntil = Date().addingTimeInterval(1.5)
+            self.openApp(url)
+            self.focusNewWindow(of: pid, excluding: [])
+        }
+    }
+
+    private func openApp(_ url: URL) {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: config)
+    }
+
+    /// Waits (up to ~2s) for a new window of `pid` to show up in this workspace, then focuses it.
+    private func focusNewWindow(of pid: pid_t, excluding before: Set<CGWindowID>, attempt: Int = 0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            self.refresh()
+            if let id = self.current.windows.last(where: { self.windows[$0]?.pid == pid && !before.contains($0) }),
+               let w = self.windows[id] {
+                self.focus(w)
+            } else if attempt < 8 {
+                self.focusNewWindow(of: pid, excluding: before, attempt: attempt + 1)
+            }
+        }
+    }
+
+    /// Presses File ▸ New Window (or its translation) if the app has one.
+    private func pressNewWindowMenuItem(pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let bar = AX.element(app, kAXMenuBarAttribute) else { return false }
+        let titles = ["new window", "nueva ventana", "nouvelle fenêtre", "neues fenster",
+                      "nuova finestra", "nova janela", "nieuw venster", "nowe okno"]
+        for top in AX.children(bar) {
+            for menu in AX.children(top) {
+                for item in AX.children(menu) {
+                    guard let t = AX.string(item, kAXTitleAttribute)?.lowercased(),
+                          titles.contains(where: { t.hasPrefix($0) }),
+                          AX.bool(item, kAXEnabledAttribute) != false else { continue }
+                    return AX.press(item)
+                }
+            }
+        }
+        return false
+    }
+}
+
+private func axCallback(_ observer: AXObserver, _ element: AXUIElement, _ notification: CFString, _ refcon: UnsafeMutableRawPointer?) {
+    guard let refcon else { return }
+    let wm = Unmanaged<WindowManager>.fromOpaque(refcon).takeUnretainedValue()
+    switch notification as String {
+    case kAXWindowCreatedNotification:
+        wm.windowCreated()
+    case kAXFocusedWindowChangedNotification:
+        var pid: pid_t = 0
+        AXUIElementGetPid(element, &pid)
+        if pid == NSWorkspace.shared.frontmostApplication?.processIdentifier {
+            wm.focusChanged(pid: pid)
+        }
+    default:
+        break
+    }
+}

@@ -1,0 +1,129 @@
+# HyprMac
+
+Hyprland-style workspaces for macOS. HyprMac is a small menu bar app that groups your windows into workspaces. Only the windows in the current workspace are visible, and switching is instant, with no animation and no macOS Spaces involved.
+
+- ⌘Tab only cycles through the windows of the current workspace
+- Hold-and-release workspace switcher, in most-recently-used order
+- Named workspaces that are created and deleted as you go
+- Move windows between workspaces from the keyboard
+- Custom ⌥ shortcuts to launch apps or open a new window of them
+- Workspaces are saved and restored across restarts and reboots
+- No SIP changes and no scripting addition: everything goes through the Accessibility API
+
+## Requirements
+
+- macOS 13 Ventura or later. Developed on macOS 26.
+- Swift 5.9 or later: Xcode, or the Command Line Tools (`xcode-select --install`)
+- Accessibility permission. HyprMac asks for it on first launch.
+
+## Keys
+
+| Keys | Action |
+|---|---|
+| ⌘Tab / ⌘⇧Tab | Window switcher: cycles through the windows of the **current workspace** in most-recently-used order. Hold ⌘ and release it to pick. ← → also move, Esc cancels. |
+| ⌥Tab / ⌥⇧Tab | Workspace switcher: workspace names in most-recently-used order, like ⌘Tab. Hold ⌥ and press Tab to step (↑ ↓ also work), then release to switch. Esc cancels. A quick tap goes back to the previous workspace. |
+| ⌥, | Rename the current workspace. Enter saves and Esc cancels. Leaving the name empty resets it to its number. |
+| ⌥L / ⌥H | The same switcher. L steps forward through recent workspaces and H steps back (a quick ⌥H jumps to the least recently used). |
+| ⌥⇧L / ⌥⇧H | The same switcher in “Move window to” mode. Pick a workspace and release ⌥; the focused window moves there and you go with it. |
+| ⌥N | New empty workspace |
+| ⌥⇧N | New workspace that takes the focused window with it |
+
+- A workspace is deleted as soon as you leave it while it is empty. Only the active workspace can ever be empty.
+- New windows open in the active workspace.
+- If something else focuses a window in another workspace, HyprMac switches to that workspace. That includes a Dock click, a notification or `open`. You can turn this off with **Follow focus** in the menu.
+- Workspaces are named `1`, `2`, … by position until you rename them.
+- **The Dock is hidden while HyprMac runs.** HyprMac turns on Dock auto-hide with a very long delay, so the Dock never appears, and restores your own Dock settings when you quit. You can turn this off with **Hide Dock while HyprMac runs** in the menu.
+- The menu bar shows the current workspace's name. Click it to see every workspace and its apps, to jump to one, or to rename the current one.
+
+## Persistence
+
+Workspaces are saved to `~/Library/Application Support/HyprMac/session.json`: their names, their order, which windows each one holds, and which workspace is current. When HyprMac starts, it puts windows back in three steps:
+
+1. **Exact match.** Windows that are still open go back to their workspace by window ID. That's the case when you quit or rebuild HyprMac while your apps keep running.
+2. **Best guess.** For saved windows that weren't found, HyprMac looks among the remaining windows for one from the same app. It prefers the same document, then the same title, then any window of that app. This covers apps you relaunched and reboots.
+3. **Leftovers.** Windows that match nothing go into one new workspace with no name.
+
+For the first minute after launch, windows that appear late are matched the same way, for example apps that are still opening at login. During that minute, a new window from an app that had a window saved in another workspace goes to that workspace instead of the current one.
+
+Windows on another macOS Space or in a fullscreen app are only seen once you visit that Space.
+
+## App shortcuts
+
+Open **App Shortcuts…** from the menu bar to bind apps to your own keys:
+
+- **Add App…** lets you pick any app. Click its shortcut field and press the keys. Every shortcut has to include ⌥, and ⌃, ⇧ and ⌘ are optional. HyprMac's own keys (⌥Tab, ⌥N, ⌥H, ⌥L, ⌥,) can't be used.
+- With **New window / relaunch** off, the shortcut opens or focuses the app the same way clicking it in the Dock does.
+- With it on:
+  - If the app has a *New Window* menu item, HyprMac uses it, so a fresh window opens in the current workspace.
+  - Otherwise, HyprMac closes the app's windows and reopens it in the current workspace. The app isn't quit.
+
+Shortcuts are saved and kept between launches.
+
+## Install
+
+```bash
+git clone https://github.com/Aobies59/hyprmac.git
+cd hyprmac
+./build.sh
+open build/HyprMac.app
+```
+
+To start it automatically, move `build/HyprMac.app` to `/Applications` and add it under System Settings → General → Login Items.
+
+The first launch asks for **Accessibility** permission (System Settings → Privacy & Security → Accessibility). HyprMac starts managing windows as soon as you grant it.
+
+> `build.sh` signs the app with your Apple Development (or Developer ID) certificate when you have one. macOS then keeps the Accessibility permission across rebuilds. Without a certificate the build is ad-hoc signed, and you have to remove HyprMac from the Accessibility list and add it again after every rebuild. To pick a specific certificate, set `SIGN_IDENTITY`.
+
+## Uninstall / reset
+
+1. Quit HyprMac from its menu. That puts every window back on screen and restores the Dock and ⌘Tab.
+2. Delete the app.
+3. Optionally remove its data:
+
+```bash
+rm -rf ~/Library/Application\ Support/HyprMac
+defaults delete local.hyprmac
+```
+
+## Troubleshooting
+
+- **The menu bar shows "⚠︎ Hypr".** HyprMac doesn't have Accessibility permission. Allow it in System Settings → Privacy & Security → Accessibility. HyprMac starts within a second.
+- **A window is stuck off-screen.** Quit HyprMac from its menu: every window comes back. After a crash, launching HyprMac again restores the hidden windows.
+- **The native ⌘Tab switcher or the Dock is gone after a crash.** Launch HyprMac and quit it from the menu. That restores both.
+
+## How it works
+
+- **Hiding windows.** Windows outside the active workspace are moved to the bottom-right corner of the screen through the Accessibility API, the same technique AeroSpace uses. Their positions are saved and restored when you come back. This is instant and needs no SIP changes.
+- **Hotkeys.** A `CGEventTap` catches the hotkeys. The native ⌘Tab switcher is turned off while HyprMac runs and turned back on when you quit.
+- **Quitting.** Quitting from the menu, or sending SIGTERM or SIGINT, puts every window back on screen. Hidden window positions are also saved to `~/Library/Application Support/HyprMac/`. If HyprMac crashes, the next launch restores those windows.
+
+## Limitations
+
+- Workspaces are global: switching changes every monitor at once.
+- Native fullscreen windows live in their own Space and can't be moved, so they stay visible even outside their workspace. ⌘Tab still works from inside and outside them.
+- Only windows of regular (Dock) apps are managed.
+- Some apps (mostly Electron apps) close a window with ⌘W by hiding it. HyprMac may keep counting that window in its workspace. As a workaround, give the app a shortcut with **New window / relaunch** turned on.
+- HyprMac uses a few private macOS APIs that are common among window managers: getting a window's ID from its Accessibility element, finding which Spaces a window is on, and turning off the native ⌘Tab. A future macOS update could break them.
+- The app isn't notarized. Build it yourself with `build.sh`.
+
+## Project layout
+
+```
+Sources/HyprMac/
+  main.swift              app delegate, menu bar item and menu
+  WindowManager.swift     workspaces, window tracking, hiding and showing, focus, app-shortcut launching
+  Session.swift           saving and restoring workspaces
+  HotkeyTap.swift         global keyboard handling (CGEventTap)
+  Switcher.swift          ⌘Tab window switcher overlay
+  WorkspaceSwitcher.swift ⌥Tab workspace switcher overlay
+  RenamePanel.swift       ⌥, rename popup
+  ShortcutStore.swift     app shortcut model and storage
+  ShortcutsWindow.swift   App Shortcuts settings window (SwiftUI)
+  DockHider.swift         hides the Dock while running
+  AX.swift                Accessibility and private API helpers
+build.sh                  builds and signs build/HyprMac.app
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
