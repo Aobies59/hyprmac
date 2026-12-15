@@ -58,16 +58,10 @@ final class Switcher {
         let size = NSSize(width: CGFloat(cols) * cellWidth + 2 * padding,
                           height: CGFloat(rows) * cellHeight + 2 * padding)
 
-        let panel = self.panel ?? makePanel()
+        let panel = self.panel ?? Overlay.makePanel()
         self.panel = panel
 
-        let bg = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        bg.material = .hudWindow
-        bg.blendingMode = .behindWindow
-        bg.state = .active
-        bg.wantsLayer = true
-        bg.layer?.cornerRadius = 18
-        bg.layer?.masksToBounds = true
+        let bg = Overlay.background(size: size, radius: 18)
 
         for (i, w) in items.enumerated() {
             let col = i % cols, row = i / cols
@@ -81,6 +75,7 @@ final class Switcher {
         let origin = NSPoint(x: screen.frame.midX - size.width / 2, y: screen.frame.midY - size.height / 2)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         panel.orderFrontRegardless()
+        panel.invalidateShadow()  // shadow follows the rounded mask
     }
 
     private func cell(for w: ManagedWindow, selected: Bool, frame: NSRect) -> NSView {
@@ -113,17 +108,5 @@ final class Switcher {
         label.toolTip = "\(w.appName) — \(w.title)"
         v.addSubview(label)
         return v
-    }
-
-    private func makePanel() -> NSPanel {
-        let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        p.level = .popUpMenu
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        p.hasShadow = true
-        p.ignoresMouseEvents = true
-        p.hidesOnDeactivate = false
-        p.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary]
-        return p
     }
 }

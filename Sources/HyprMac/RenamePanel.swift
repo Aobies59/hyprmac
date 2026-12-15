@@ -33,6 +33,7 @@ final class RenamePanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         panel.setFrameOrigin(NSPoint(x: screen.frame.midX - size.width / 2, y: screen.frame.midY - size.height / 2))
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
+        panel.invalidateShadow()
         panel.makeFirstResponder(field)
         field.currentEditor()?.selectAll(nil)
         NSLog("HyprMac: rename popup shown, isKey=\(panel.isKeyWindow)")

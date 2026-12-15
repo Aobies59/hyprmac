@@ -109,6 +109,7 @@ final class WorkspaceSwitcher {
         let origin = NSPoint(x: screen.frame.midX - width / 2, y: screen.frame.midY - height / 2)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         panel.orderFrontRegardless()
+        panel.invalidateShadow()  // shadow follows the rounded mask
     }
 }
 
@@ -126,14 +127,27 @@ enum Overlay {
         return p
     }
 
-    static func background(size: NSSize) -> NSVisualEffectView {
+    /// Blurred rounded background. The rounding must come from `maskImage`: with behind-window
+    /// blending the blur is drawn by the window server for the whole window rectangle, so a layer
+    /// corner radius alone leaves a square backdrop showing behind the rounded corners.
+    static func background(size: NSSize, radius: CGFloat = 14) -> NSVisualEffectView {
         let bg = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
         bg.material = .hudWindow
         bg.blendingMode = .behindWindow
         bg.state = .active
-        bg.wantsLayer = true
-        bg.layer?.cornerRadius = 14
-        bg.layer?.masksToBounds = true
+        bg.maskImage = roundedMask(radius: radius)
         return bg
+    }
+
+    private static func roundedMask(radius: CGFloat) -> NSImage {
+        let edge = radius * 2 + 1
+        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
     }
 }
