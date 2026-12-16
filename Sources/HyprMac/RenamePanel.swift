@@ -45,7 +45,7 @@ final class RenamePanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     private func makePanel(size: NSSize) -> KeyPanel {
         let p = KeyPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        p.level = .popUpMenu
+        p.level = OverlayLevel.level
         p.isFloatingPanel = true
         p.becomesKeyOnlyIfNeeded = false
         p.hidesOnDeactivate = false

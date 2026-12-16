@@ -92,20 +92,28 @@ defaults delete local.hyprmac
 - **The menu bar shows "⚠︎ Hypr".** HyprMac doesn't have Accessibility permission. Allow it in System Settings → Privacy & Security → Accessibility. HyprMac starts within a second.
 - **A window is stuck off-screen.** Quit HyprMac from its menu: every window comes back. After a crash, launching HyprMac again restores the hidden windows.
 - **The native ⌘Tab switcher or the Dock is gone after a crash.** Launch HyprMac and quit it from the menu. That restores both.
+- **Debug log.** To see what the switchers do, turn on the log and restart HyprMac:
+
+  ```bash
+  defaults write local.hyprmac debugLog -bool true
+  ```
+
+  It's written to `~/Library/Logs/HyprMac.log`. Turn it off with `defaults delete local.hyprmac debugLog`.
 
 ## How it works
 
 - **Hiding windows.** Windows outside the active workspace are moved to the bottom-right corner of the screen through the Accessibility API, the same technique AeroSpace uses. Their positions are saved and restored when you come back. This is instant and needs no SIP changes.
 - **Hotkeys.** A `CGEventTap` catches the hotkeys. The native ⌘Tab switcher is turned off while HyprMac runs and turned back on when you quit.
+- **Fullscreen games.** Games such as League of Legends take over the display: their window sits above everything and macOS keeps them in front. To switch away from one, HyprMac hides the game (it keeps running) and then focuses your pick. Choosing the game again, in ⌘Tab or by switching to its workspace, unhides it. Windows are brought forward through the window server, the way AltTab does it.
 - **Quitting.** Quitting from the menu, or sending SIGTERM or SIGINT, puts every window back on screen. Hidden window positions are also saved to `~/Library/Application Support/HyprMac/`. If HyprMac crashes, the next launch restores those windows.
 
 ## Limitations
 
 - Workspaces are global: switching changes every monitor at once.
 - Native fullscreen windows live in their own Space and can't be moved, so they stay visible even outside their workspace. ⌘Tab still works from inside and outside them.
-- Only windows of regular (Dock) apps are managed.
+- Only windows of regular (Dock) apps are managed, plus windows that an app draws from a helper process (Steam).
 - ⌘H no longer keeps an app's windows in their workspace: an unhidden app comes back in the current workspace. This is the price of handling apps that hide themselves on ⌘W.
-- HyprMac uses a few private macOS APIs that are common among window managers: getting a window's ID from its Accessibility element, finding which Spaces a window is on, and turning off the native ⌘Tab. A future macOS update could break them.
+- HyprMac uses a few private macOS APIs that are common among window managers: getting a window's ID from its Accessibility element, finding which Spaces a window is on, bringing a window to the front through the window server, and turning off the native ⌘Tab. A future macOS update could break them.
 - The app isn't notarized. Build it yourself with `build.sh`.
 
 ## Project layout
@@ -124,6 +132,7 @@ Sources/HyprMac/
   DockHider.swift         hides the Dock while running
   LaunchAtLogin.swift     registers the login item
   AX.swift                Accessibility and private API helpers
+  DebugLog.swift          optional troubleshooting log
 build.sh                  builds and signs build/HyprMac.app
 ```
 

@@ -117,7 +117,7 @@ final class WorkspaceSwitcher {
 enum Overlay {
     static func makePanel() -> NSPanel {
         let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        p.level = .popUpMenu
+        p.level = OverlayLevel.level
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true

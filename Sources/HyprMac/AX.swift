@@ -128,8 +128,64 @@ enum AX {
     static func isManageable(_ el: AXUIElement) -> Bool {
         guard string(el, kAXRoleAttribute) == kAXWindowRole else { return false }
         let subrole = string(el, kAXSubroleAttribute)
+        if subrole == kAXUnknownSubrole { return coversDisplay(el) }  // fullscreen games
         guard subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole else { return false }
         if let s = size(el), s.width < 50 || s.height < 50 { return false }
         return true
     }
+
+    /// True if the window is at least as big as one of the displays. Fullscreen games that take
+    /// over the display report an unusual window type; this lets them in without letting in
+    /// tooltips and other small odd windows.
+    static func coversDisplay(_ el: AXUIElement) -> Bool {
+        guard let s = size(el) else { return false }
+        return NSScreen.screens.contains { s.width >= $0.frame.width && s.height >= $0.frame.height }
+    }
+}
+
+// MARK: - Forceful focus (the method AltTab and yabai use)
+
+/// Brings a window's process to the front and makes that window key through the window server
+/// (SkyLight), marked as user-generated. Plain app activation can be refused, for example while
+/// a fullscreen game is in front. Returns false if the private functions are unavailable.
+enum FrontProcess {
+    private typealias GetPSN = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
+    private typealias SetFront = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, CGWindowID, UInt32) -> CGError
+    private typealias PostRecord = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>) -> CGError
+
+    private static let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    private static let getPSN: GetPSN? = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY)
+        .flatMap { dlsym($0, "GetProcessForPID") }
+        .map { unsafeBitCast($0, to: GetPSN.self) }
+    private static let setFront: SetFront? = skyLight.flatMap { dlsym($0, "_SLPSSetFrontProcessWithOptions") }
+        .map { unsafeBitCast($0, to: SetFront.self) }
+    private static let postRecord: PostRecord? = skyLight.flatMap { dlsym($0, "SLPSPostEventRecordTo") }
+        .map { unsafeBitCast($0, to: PostRecord.self) }
+
+    private static let userGenerated: UInt32 = 0x200
+    static var isAvailable: Bool { getPSN != nil && setFront != nil && postRecord != nil }
+
+    @discardableResult
+    static func focus(pid: pid_t, window: CGWindowID) -> Bool {
+        guard let getPSN, let setFront, let postRecord else { return false }
+        var psn = ProcessSerialNumber()
+        guard getPSN(pid, &psn) == noErr else { return false }
+        guard setFront(&psn, window, userGenerated) == .success else { return false }
+        // Make the window key: two synthetic window-server event records (press, release).
+        var bytes = [UInt8](repeating: 0, count: 0xf8)
+        bytes[0x04] = 0xf8
+        bytes[0x3a] = 0x10
+        withUnsafeBytes(of: window) { for (i, b) in $0.enumerated() { bytes[0x3c + i] = b } }
+        for i in 0x20..<0x30 { bytes[i] = 0xff }
+        bytes[0x08] = 0x01
+        _ = bytes.withUnsafeMutableBufferPointer { postRecord(&psn, $0.baseAddress!) }
+        bytes[0x08] = 0x02
+        _ = bytes.withUnsafeMutableBufferPointer { postRecord(&psn, $0.baseAddress!) }
+        return true
+    }
+}
+
+/// Window level for overlays: above everything, including fullscreen games that capture the display.
+enum OverlayLevel {
+    static let level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) + 1)
 }

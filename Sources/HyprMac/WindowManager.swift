@@ -63,6 +63,8 @@ final class WindowManager {
     private(set) var windows: [CGWindowID: ManagedWindow] = [:]
     /// Most-recently-focused first.
     private var mru: [CGWindowID] = []
+    /// Fullscreen games HyprMac hid in order to switch away from them (see `focus`).
+    private var hiddenGames: Set<pid_t> = []
     /// Workspaces, most recently visited first.
     private var wsRecency: [Workspace] = []
 
@@ -219,13 +221,27 @@ final class WindowManager {
     }
 
     func focus(_ w: ManagedWindow) {
+        // A fullscreen game that has taken over the display won't give up the front: macOS keeps
+        // it on top whatever we focus. Hide it (it keeps running, and stays in its workspace);
+        // focusing its window later unhides it.
+        if let game = capturingFrontApp(), game.processIdentifier != w.pid {
+            hiddenGames.insert(game.processIdentifier)
+            game.hide()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier != w.pid else { return }
+                FrontProcess.focus(pid: w.pid, window: w.id)
+            }
+        }
+        hiddenGames.remove(w.pid)
         for app in [w.app, w.displayApp].compactMap({ $0 }) where app.isHidden { app.unhide() }
         if w.isMinimized { AX.set(w.element, kAXMinimizedAttribute, false) }
         let appEl = AXUIElementCreateApplication(w.pid)
         AX.set(appEl, kAXFrontmostAttribute, true)
         AX.set(w.element, kAXMainAttribute, true)
         AXUIElementPerformAction(w.element, kAXRaiseAction as CFString)
-        w.app?.activate(options: [])
+        // Ask the window server directly; plain activation is refused while a fullscreen game
+        // holds the front. Fall back to normal activation if that isn't available.
+        if !FrontProcess.focus(pid: w.pid, window: w.id) { w.app?.activate(options: []) }
         touch(w.id)
     }
 
@@ -264,6 +280,12 @@ final class WindowManager {
 
     func hide(_ w: ManagedWindow) {
         guard w.savedPosition == nil, !w.hiddenWhileMinimized else { return }
+        // A display-capturing game can't be moved off-screen; hide the game instead.
+        if Self.isCaptureWindow(w.id), let app = w.app {
+            hiddenGames.insert(w.pid)
+            app.hide()
+            return
+        }
         // Native fullscreen windows live in their own Space and can't be moved.
         if AX.bool(w.element, "AXFullScreen") == true { return }
         if w.isMinimized {
@@ -277,6 +299,7 @@ final class WindowManager {
 
     private func show(_ w: ManagedWindow) {
         w.hiddenWhileMinimized = false
+        if hiddenGames.remove(w.pid) != nil { w.app?.unhide() }
         guard let pos = w.savedPosition else { return }
         AX.setPosition(w.element, pos)
         w.savedPosition = nil
@@ -331,10 +354,13 @@ final class WindowManager {
 
         // 2. Drop windows that are really gone, asking the window server (which sees all Spaces).
         var removed = false
+        hiddenGames = hiddenGames.filter { NSRunningApplication(processIdentifier: $0) != nil }
         for w in Array(windows.values) {
             let alive: Bool
             if candidates[w.id] == nil {
                 alive = false  // closed (or the app quit)
+            } else if hiddenGames.contains(w.pid) {
+                alive = true  // a fullscreen game HyprMac hid to switch away; it keeps its workspace
             } else if w.app?.isHidden == true || w.displayApp?.isHidden == true {
                 // A hidden app's windows leave their workspace. Some apps (Beeper, Discord and other
                 // Electron apps) hide themselves on ⌘W, which looks exactly like ⌘H. When the app
@@ -357,12 +383,34 @@ final class WindowManager {
     }
 
     /// Normal-level, not fully transparent windows on any Space, mapped to "currently drawn on screen".
+    /// Window level of a game that has taken over the display; it covers everything else.
+    static let captureLevel = Int(CGShieldingWindowLevel())
+
+    /// True if the window is drawn at display-capture level (a fullscreen game).
+    static func isCaptureWindow(_ id: CGWindowID) -> Bool {
+        guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+              let layer = info.first?[kCGWindowLayer as String] as? Int else { return false }
+        return layer >= captureLevel
+    }
+
+    /// The frontmost app, if it is a game covering the display with a capture-level window.
+    private func capturingFrontApp() -> NSRunningApplication? {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let info = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+        let captures = info.contains {
+            ($0[kCGWindowOwnerPID as String] as? pid_t) == front.processIdentifier
+                && (($0[kCGWindowLayer as String] as? Int) ?? 0) >= Self.captureLevel
+        }
+        return captures ? front : nil
+    }
+
     private static func normalWindowIDs() -> [CGWindowID: Bool] {
         guard let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return [:] }
         var ids: [CGWindowID: Bool] = [:]
         for w in info {
-            guard (w[kCGWindowLayer as String] as? Int) == 0,
+            guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0 || layer >= Self.captureLevel,
                   (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
                   let id = w[kCGWindowNumber as String] as? Int else { continue }
             ids[CGWindowID(id)] = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false

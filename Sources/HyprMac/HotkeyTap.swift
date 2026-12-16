@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Carbon
 
 /// Global keyboard interception through a CGEventTap (needs Accessibility permission).
 ///
@@ -66,6 +67,13 @@ final class HotkeyTap {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         SymbolicHotKey.setNativeCommandTab(enabled: false)
+        if DebugLog.enabled {
+            DebugLog.log("event tap started, window-server focus available=\(FrontProcess.isAvailable)")
+            Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                guard let tap = self?.tap else { return }
+                DebugLog.log("heartbeat: tapEnabled=\(CGEvent.tapIsEnabled(tap: tap)) secureInput=\(IsSecureEventInputEnabled()) front=\(DebugLog.frontmost)")
+            }
+        }
         return true
     }
 
@@ -76,6 +84,7 @@ final class HotkeyTap {
 
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            DebugLog.log("tap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "user input")), re-enabling")
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         }
@@ -99,6 +108,9 @@ final class HotkeyTap {
 
         guard type == .keyDown else { return false }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
+        if key == Key.tab && (cmd || opt) {
+            DebugLog.log("tab key: cmd=\(cmd) opt=\(opt) session=\(session) front=\(DebugLog.frontmost)")
+        }
 
         switch session {
         case .windows:
@@ -138,7 +150,10 @@ final class HotkeyTap {
         if key == Key.tab && cmd && !opt && !ctrl {
             session = .windows
             async { [self] in
-                switcher.begin(windows: wm.windowsForSwitcher(), reverse: shift)
+                let list = wm.windowsForSwitcher()
+                DebugLog.log("window switcher: \(list.map { "\($0.appName)#\($0.id)" })")
+                if DebugLog.enabled { DebugLog.log(wm.debugDescribeFront()) }
+                switcher.begin(windows: list, reverse: shift)
                 // Cmd may have been released before we got here.
                 if session != .windows { commitWindow() }
             }
@@ -182,11 +197,20 @@ final class HotkeyTap {
     }
 
     private func commitWindow() {
-        if let w = switcher.commit() { wm.focus(w) }
+        let w = switcher.commit()
+        DebugLog.log("window commit: \(w.map { "\($0.appName)#\($0.id)" } ?? "none")")
+        if let w { wm.focus(w) }
+        if DebugLog.enabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { DebugLog.log("after commit front=\(DebugLog.frontmost)") }
+        }
     }
 
     private func commitWorkspace() {
-        guard let (ws, moving) = wsSwitcher.commit() else { return }
+        guard let (ws, moving) = wsSwitcher.commit() else { DebugLog.log("workspace commit: none"); return }
+        DebugLog.log("workspace commit: \(wm.name(of: ws)) moving=\(moving.map(String.init) ?? "-")")
+        if DebugLog.enabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { DebugLog.log("after commit front=\(DebugLog.frontmost)") }
+        }
         if let moving { wm.moveWindow(moving, to: ws) } else { wm.switchTo(ws) }
     }
 
