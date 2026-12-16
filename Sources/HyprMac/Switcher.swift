@@ -92,7 +92,7 @@ final class Switcher {
         }
 
         let icon = NSImageView(frame: NSRect(x: (v.bounds.width - 64) / 2, y: v.bounds.height - 74, width: 64, height: 64))
-        icon.image = w.app?.icon
+        icon.image = w.displayApp?.icon
         icon.imageScaling = .scaleProportionallyUpOrDown
         v.addSubview(icon)
 

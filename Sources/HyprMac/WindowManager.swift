@@ -18,10 +18,30 @@ final class ManagedWindow {
     }
 
     var app: NSRunningApplication? { NSRunningApplication(processIdentifier: pid) }
+    /// The app the user sees: for a helper process (Steam Helper) its parent app (Steam).
+    var displayApp: NSRunningApplication? { app.flatMap { ownerApp(of: $0) } ?? app }
     var title: String { AX.string(element, kAXTitleAttribute) ?? "" }
-    var appName: String { app?.localizedName ?? "" }
+    var appName: String { displayApp?.localizedName ?? "" }
     var isMinimized: Bool { AX.bool(element, kAXMinimizedAttribute) ?? false }
     var document: String? { AX.string(element, kAXDocumentAttribute) }
+}
+
+/// Apps whose windows HyprMac manages: regular apps (in the Dock), plus helper processes that
+/// draw a regular app's main window. Steam's window, for example, belongs to "Steam Helper",
+/// a background-only process whose bundle ID extends Steam's. Other background apps (menu-bar
+/// utilities such as BetterTouchTool) stay out.
+func isManagedApp(_ app: NSRunningApplication) -> Bool {
+    if app.activationPolicy == .regular { return true }
+    return app.activationPolicy == .accessory && ownerApp(of: app) != nil
+}
+
+/// For a helper process, the running regular app it belongs to (bundle ID "<parent>.something").
+func ownerApp(of app: NSRunningApplication) -> NSRunningApplication? {
+    guard app.activationPolicy != .regular, let id = app.bundleIdentifier else { return nil }
+    return NSWorkspace.shared.runningApplications.first {
+        $0.activationPolicy == .regular && $0.processIdentifier != app.processIdentifier
+            && ($0.bundleIdentifier.map { id.hasPrefix($0 + ".") } ?? false)
+    }
 }
 
 final class Workspace {
@@ -199,7 +219,7 @@ final class WindowManager {
     }
 
     func focus(_ w: ManagedWindow) {
-        if let app = w.app, app.isHidden { app.unhide() }
+        for app in [w.app, w.displayApp].compactMap({ $0 }) where app.isHidden { app.unhide() }
         if w.isMinimized { AX.set(w.element, kAXMinimizedAttribute, false) }
         let appEl = AXUIElementCreateApplication(w.pid)
         AX.set(appEl, kAXFrontmostAttribute, true)
@@ -296,7 +316,7 @@ final class WindowManager {
         // 1. Adopt new windows. AX only lists windows on the *current* Space, so this pass can
         //    discover windows but must never be used to decide that a window is gone.
         for app in NSWorkspace.shared.runningApplications
-        where app.activationPolicy == .regular && app.processIdentifier != me && !app.isHidden {
+        where isManagedApp(app) && app.processIdentifier != me && !app.isHidden {
             let pid = app.processIdentifier
             let appEl = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(appEl, 0.25)
@@ -315,7 +335,7 @@ final class WindowManager {
             let alive: Bool
             if candidates[w.id] == nil {
                 alive = false  // closed (or the app quit)
-            } else if w.app?.isHidden == true {
+            } else if w.app?.isHidden == true || w.displayApp?.isHidden == true {
                 // A hidden app's windows leave their workspace. Some apps (Beeper, Discord and other
                 // Electron apps) hide themselves on ⌘W, which looks exactly like ⌘H. When the app
                 // comes back, its windows are adopted into the current workspace like new ones.
@@ -395,7 +415,7 @@ final class WindowManager {
 
     private func observe(_ app: NSRunningApplication) {
         let pid = app.processIdentifier
-        guard app.activationPolicy == .regular, pid != getpid(), observers[pid] == nil else { return }
+        guard isManagedApp(app), pid != getpid(), observers[pid] == nil else { return }
         var observer: AXObserver?
         guard AXObserverCreate(pid, axCallback, &observer) == .success, let observer else { return }
         let appEl = AXUIElementCreateApplication(pid)
@@ -437,7 +457,7 @@ final class WindowManager {
     private func recoverFromCrash() {
         guard let data = try? Data(contentsOf: Self.stateURL),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: [Double]], !dict.isEmpty else { return }
-        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+        for app in NSWorkspace.shared.runningApplications where isManagedApp(app) {
             let appEl = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(appEl, 0.25)
             for el in AX.windows(ofApp: appEl) ?? [] {
