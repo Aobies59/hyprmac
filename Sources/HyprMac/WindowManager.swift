@@ -63,6 +63,10 @@ final class WindowManager {
     private(set) var windows: [CGWindowID: ManagedWindow] = [:]
     /// Most-recently-focused first.
     private var mru: [CGWindowID] = []
+    /// True while the Mac sleeps, the displays are off or the screen is locked (see `start`).
+    private var windowServerUnreliable = false
+    /// No window is dropped before this time (set after waking, unlocking or a display change).
+    private var holdRemovalsUntil = Date.distantPast
     /// Fullscreen games HyprMac hid in order to switch away from them (see `focus`).
     private var hiddenGames: Set<pid_t> = []
     /// Workspaces, most recently visited first.
@@ -102,6 +106,30 @@ final class WindowManager {
         for app in NSWorkspace.shared.runningApplications { observe(app) }
 
         let nc = NSWorkspace.shared.notificationCenter
+        // While the Mac sleeps (including short maintenance wakes with the lid closed), the
+        // displays are off or the screen is locked, the window server can report every window as
+        // missing or not drawn. Never decide that windows are closed then, nor for a few seconds
+        // after things come back, or whole workspaces get dropped.
+        let pause: (Notification) -> Void = { [weak self] _ in self?.windowServerUnreliable = true }
+        let resume: (Notification) -> Void = { [weak self] _ in
+            self?.windowServerUnreliable = false
+            self?.holdRemovalsUntil = Date().addingTimeInterval(5)
+        }
+        for n in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                  NSWorkspace.sessionDidResignActiveNotification] {
+            nc.addObserver(forName: n, object: nil, queue: .main, using: pause)
+        }
+        for n in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                  NSWorkspace.sessionDidBecomeActiveNotification] {
+            nc.addObserver(forName: n, object: nil, queue: .main, using: resume)
+        }
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main, using: pause)
+        dnc.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main, using: resume)
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.holdRemovalsUntil = Date().addingTimeInterval(5)
+        }
         nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             // AX is usually not ready the instant an app launches.
@@ -353,6 +381,14 @@ final class WindowManager {
         }
 
         // 2. Drop windows that are really gone, asking the window server (which sees all Spaces).
+        //    Skip this while its answers can't be trusted (asleep, locked, no display, or an
+        //    empty list), or every window would look closed.
+        var activeDisplays: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &activeDisplays)
+        guard !windowServerUnreliable, Date() >= holdRemovalsUntil, activeDisplays > 0, !candidates.isEmpty else {
+            changed()
+            return
+        }
         var removed = false
         hiddenGames = hiddenGames.filter { NSRunningApplication(processIdentifier: $0) != nil }
         for w in Array(windows.values) {
@@ -374,6 +410,7 @@ final class WindowManager {
                 alive = w.isMinimized  // otherwise it was ordered out (e.g. a settings window "closed" by hiding it)
             }
             if !alive {
+                show(w)  // never leave a dropped window parked off-screen
                 forget(w.id)
                 removed = true
             }
@@ -536,10 +573,18 @@ extension WindowManager {
         let pid = running.processIdentifier
         let before = Set(windows.values.filter { $0.pid == pid }.map(\.id))
 
-        if pressNewWindowMenuItem(pid: pid) {
+        switch pressNewWindowMenuItem(pid: pid) {
+        case .pressed:
             suppressFollowUntil = Date().addingTimeInterval(1.5)
             focusNewWindow(of: pid, excluding: before)
             return
+        case .menuUnreadable:
+            // The app didn't answer (busy, or just after waking). Closing its windows on a guess
+            // could destroy work, so just bring the app forward.
+            openApp(url)
+            return
+        case .noItem:
+            break
         }
 
         // No "New Window": close every window of the app and reopen it in this workspace.
@@ -582,10 +627,14 @@ extension WindowManager {
     /// Presses the app's "New Window" menu item (or its translation) if it has one.
     /// Exact "New Window…" titles win; otherwise any item naming both "new" and "window", such as
     /// Finder's "New Finder Window". Private / incognito windows are only used as a last resort.
-    private func pressNewWindowMenuItem(pid: pid_t) -> Bool {
+    private enum NewWindowResult { case pressed, noItem, menuUnreadable }
+
+    private func pressNewWindowMenuItem(pid: pid_t) -> NewWindowResult {
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.5)
-        guard let bar = AX.element(app, kAXMenuBarAttribute) else { return false }
+        AXUIElementSetMessagingTimeout(app, 1.0)
+        guard let bar = AX.element(app, kAXMenuBarAttribute) else { return .menuUnreadable }
+        let menus = AX.children(bar)
+        guard !menus.isEmpty else { return .menuUnreadable }
         // (word for "new", word for "window") per language; the exact phrase is "new window" order.
         let pairs: [(String, String)] = [
             ("new", "window"), ("nueva", "ventana"), ("nuevo", "ventana"), ("nouvelle", "fenêtre"),
@@ -608,7 +657,7 @@ extension WindowManager {
         }
 
         var best: (score: Int, item: AXUIElement)?
-        for top in AX.children(bar) {
+        for top in menus {
             for menu in AX.children(top) {
                 for item in AX.children(menu) {
                     guard let t = AX.string(item, kAXTitleAttribute), !t.isEmpty,
@@ -616,12 +665,12 @@ extension WindowManager {
                           AX.children(item).isEmpty else { continue }  // skip submenus
                     let s = score(t)
                     if s > (best?.score ?? 0) { best = (s, item) }
-                    if s == 3 { return AX.press(item) }
+                    if s == 3 { return AX.press(item) ? .pressed : .menuUnreadable }
                 }
             }
         }
-        if let best { return AX.press(best.item) }
-        return false
+        if let best { return AX.press(best.item) ? .pressed : .menuUnreadable }
+        return .noItem
     }
 }
 
