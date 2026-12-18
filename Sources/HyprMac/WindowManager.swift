@@ -123,6 +123,18 @@ final class WindowManager {
                   NSWorkspace.sessionDidBecomeActiveNotification] {
             nc.addObserver(forName: n, object: nil, queue: .main, using: resume)
         }
+        // Before a restart, shutdown or logout, put every window back on screen while apps are
+        // still running: apps such as Safari save their windows' positions as they quit and
+        // reopen them there, so a hidden window would come back off-screen. If the restart is
+        // cancelled, hide the other workspaces again.
+        nc.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.showAll()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+                guard let self else { return }
+                self.activate(self.current, force: true)
+            }
+        }
         let dnc = DistributedNotificationCenter.default()
         dnc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main, using: pause)
         dnc.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main, using: resume)
@@ -263,6 +275,7 @@ final class WindowManager {
         hiddenGames.remove(w.pid)
         for app in [w.app, w.displayApp].compactMap({ $0 }) where app.isHidden { app.unhide() }
         if w.isMinimized { AX.set(w.element, kAXMinimizedAttribute, false) }
+        rescueIfStranded(w)
         let appEl = AXUIElementCreateApplication(w.pid)
         AX.set(appEl, kAXFrontmostAttribute, true)
         AX.set(w.element, kAXMainAttribute, true)
@@ -322,7 +335,39 @@ final class WindowManager {
         }
         guard let pos = AX.position(w.element) else { return }
         w.savedPosition = pos
-        AX.setPosition(w.element, Self.parkingPoint())
+        let park = Self.parkingPoint()
+        AX.setPosition(w.element, park)
+        // Some apps ignore the first move while busy; check and try once more.
+        if let now = AX.position(w.element), abs(now.x - park.x) > 100 {
+            AX.setPosition(w.element, park)
+        }
+    }
+
+    /// Moves a window back onto a display if almost none of it is visible. A window can be left
+    /// at the hiding spot by an app that restores its windows' last positions after a restart
+    /// (Safari does), or by anything else that moved it while HyprMac had it hidden.
+    func rescueIfStranded(_ w: ManagedWindow) {
+        guard w.savedPosition == nil, AX.bool(w.element, "AXFullScreen") != true,
+              let pos = AX.position(w.element), let size = AX.size(w.element),
+              size.width > 0, size.height > 0 else { return }
+        let frame = CGRect(origin: pos, size: size)
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+        let displays = ids.map { CGDisplayBounds($0) }
+        guard !displays.isEmpty else { return }
+        let visible = displays.reduce(0.0) { sum, d in
+            let i = d.intersection(frame)
+            return sum + (i.isNull ? 0 : i.width * i.height)
+        }
+        // Visible enough if at least a 100×100 area (or 10% of the window) is on a display.
+        guard visible < min(10_000, frame.width * frame.height * 0.1) else { return }
+        let main = CGDisplayBounds(CGMainDisplayID())
+        let menuBar: CGFloat = 30
+        let x = main.minX + max(0, (main.width - size.width) / 2)
+        let y = main.minY + menuBar + max(0, (main.height - menuBar - size.height) / 2)
+        AX.setPosition(w.element, CGPoint(x: x, y: y))
     }
 
     private func show(_ w: ManagedWindow) {
@@ -331,6 +376,7 @@ final class WindowManager {
         guard let pos = w.savedPosition else { return }
         AX.setPosition(w.element, pos)
         w.savedPosition = nil
+        rescueIfStranded(w)  // e.g. the saved spot was on a display that's gone now
     }
 
     /// Bottom-right corner of the right-most display (in AX / top-left coordinates).
@@ -375,6 +421,7 @@ final class WindowManager {
                 guard let id = AX.windowID(el), windows[id] == nil else { continue }
                 guard isShown(id) || AX.bool(el, kAXMinimizedAttribute) == true, AX.isManageable(el) else { continue }
                 let w = ManagedWindow(id: id, pid: pid, element: el)
+                rescueIfStranded(w)
                 windows[id] = w
                 if collectNew != nil { collectNew!.append(w) } else { place(w) }
             }
@@ -529,19 +576,32 @@ final class WindowManager {
     }
 
     /// Remembers where hidden windows belong, so a crash never strands them off-screen.
+    /// When the Mac last booted. Window ids start over after a reboot, so hidden-window data
+    /// from an earlier boot points at the wrong windows.
+    private static var bootTime: Int {
+        var tv = timeval()
+        var size = MemoryLayout<timeval>.size
+        sysctlbyname("kern.boottime", &tv, &size, nil, 0)
+        return tv.tv_sec
+    }
+
     private func persist() {
         var dict: [String: [Double]] = [:]
         for w in windows.values {
             if let p = w.savedPosition { dict[String(w.id)] = [p.x, p.y] }
         }
-        if let data = try? JSONSerialization.data(withJSONObject: dict) {
+        let state: [String: Any] = ["boot": Self.bootTime, "windows": dict]
+        if let data = try? JSONSerialization.data(withJSONObject: state) {
             try? data.write(to: Self.stateURL)
         }
     }
 
     private func recoverFromCrash() {
+        defer { try? FileManager.default.removeItem(at: Self.stateURL) }
         guard let data = try? Data(contentsOf: Self.stateURL),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: [Double]], !dict.isEmpty else { return }
+              let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              state["boot"] as? Int == Self.bootTime,  // from an earlier boot: ids mean other windows now
+              let dict = state["windows"] as? [String: [Double]], !dict.isEmpty else { return }
         for app in NSWorkspace.shared.runningApplications where isManagedApp(app) {
             let appEl = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(appEl, 0.25)
@@ -551,7 +611,6 @@ final class WindowManager {
                 }
             }
         }
-        try? FileManager.default.removeItem(at: Self.stateURL)
     }
 }
 
