@@ -14,7 +14,7 @@ Hyprland-style workspaces for macOS. HyprMac is a small menu bar app that groups
 
 - macOS 13 Ventura or later. Developed on macOS 26.
 - Swift 5.9 or later: Xcode, or the Command Line Tools (`xcode-select --install`)
-- Accessibility permission. HyprMac asks for it on first launch.
+- Permission to control other apps' windows. HyprMac asks for it on first launch. On macOS 27.3 and later it's called **System & App Protection Override**; on earlier versions it's **Accessibility**.
 
 ## Keys
 
@@ -71,9 +71,14 @@ open build/HyprMac.app
 
 HyprMac adds itself as a login item, so it starts automatically when you log in. Turn this off with **Launch at login** in its menu. The login item points to the app where it was when it registered. If you move the app, for example into `/Applications`, open it once from its new location.
 
-The first launch asks for **Accessibility** permission (System Settings → Privacy & Security → Accessibility). HyprMac starts managing windows as soon as you grant it.
+The first launch asks for permission to control other apps' windows. HyprMac starts managing windows as soon as you grant it.
 
-> `build.sh` signs the app with your Apple Development (or Developer ID) certificate when you have one. macOS then keeps the Accessibility permission across rebuilds. Without a certificate the build is ad-hoc signed, and you have to remove HyprMac from the Accessibility list and add it again after every rebuild. To pick a specific certificate, set `SIGN_IDENTITY`.
+- **macOS 27.3 and later:** System Settings → Privacy & Security → **System & App Protection Override**. Allow HyprMac for all apps. If you limit it to chosen apps, windows of the other apps stay visible in every workspace. The plain Accessibility list is now only for assistive apps that Apple has approved, so HyprMac can't use it.
+- **Earlier macOS:** System Settings → Privacy & Security → **Accessibility**.
+
+**The blue menu bar indicator (macOS 27.3 and later).** macOS shows an indicator while an app uses System & App Protection Override, and HyprMac uses it all the time to move windows. To hide it for HyprMac, open System Settings → Privacy & Security → System & App Protection Override, click ⓘ next to HyprMac and turn off **Live Activities**. macOS asks for an administrator password. The indicator can still appear because of other apps.
+
+> `build.sh` signs the app with your Apple Development (or Developer ID) certificate when you have one. macOS then keeps the permission across rebuilds. Without a certificate the build is ad-hoc signed, and you have to remove HyprMac from the permission list and add it again after every rebuild. To pick a specific certificate, set `SIGN_IDENTITY`.
 
 ## Uninstall / reset
 
@@ -89,7 +94,7 @@ defaults delete local.hyprmac
 
 ## Troubleshooting
 
-- **The menu bar shows "⚠︎ Hypr".** HyprMac doesn't have Accessibility permission. Allow it in System Settings → Privacy & Security → Accessibility. HyprMac starts within a second.
+- **The menu bar shows "⚠︎ Hypr".** HyprMac doesn't have permission to control other apps' windows. Allow it in System Settings → Privacy & Security → System & App Protection Override (Accessibility before macOS 27.3). HyprMac starts within a second.
 - **A window is stuck off-screen.** Quit HyprMac from its menu: every window comes back. After a crash, launching HyprMac again restores the hidden windows.
 - **The native ⌘Tab switcher or the Dock is gone after a crash.** Launch HyprMac and quit it from the menu. That restores both.
 - **Debug log.** To see what the switchers do, turn on the log and restart HyprMac:
