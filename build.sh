@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds HyprMac.app (release) into ./build
+# Builds HyprMac.app (release) into ./build and installs it into /Applications.
+# Set INSTALL_DIR to install elsewhere, or INSTALL_DIR= (empty) to skip installing.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -36,3 +37,23 @@ else
   echo "Signed ad-hoc (Accessibility must be re-granted after each rebuild)"
 fi
 echo "Built $APP"
+
+# Install. If HyprMac is running, quit it first (it puts every window back on screen as it quits)
+# and start the installed copy afterwards.
+INSTALL_DIR="${INSTALL_DIR-/Applications}"
+if [ -n "$INSTALL_DIR" ]; then
+  DEST="$INSTALL_DIR/HyprMac.app"
+  WAS_RUNNING=0
+  if pgrep -f "HyprMac.app/Contents/MacOS/HyprMac" >/dev/null; then
+    WAS_RUNNING=1
+    pkill -TERM -f "HyprMac.app/Contents/MacOS/HyprMac" || true
+    for _ in $(seq 1 50); do pgrep -f "HyprMac.app/Contents/MacOS/HyprMac" >/dev/null || break; sleep 0.1; done
+  fi
+  rm -rf "$DEST"
+  ditto "$APP" "$DEST"
+  echo "Installed $DEST"
+  if [ "$WAS_RUNNING" = 1 ]; then
+    open "$DEST"
+    echo "Restarted HyprMac"
+  fi
+fi

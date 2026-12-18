@@ -66,10 +66,12 @@ Shortcuts are saved and kept between launches.
 git clone https://github.com/Aobies59/hyprmac.git
 cd hyprmac
 ./build.sh
-open build/HyprMac.app
+open /Applications/HyprMac.app
 ```
 
-HyprMac adds itself as a login item, so it starts automatically when you log in. Turn this off with **Launch at login** in its menu. The login item points to the app where it was when it registered. If you move the app, for example into `/Applications`, open it once from its new location.
+`build.sh` installs the app into `/Applications`. If HyprMac is already running, it quits it first and starts the new copy afterwards, so rebuilding is a single command. To install somewhere else, set `INSTALL_DIR`. To only build into `build/`, set it empty: `INSTALL_DIR= ./build.sh`.
+
+HyprMac adds itself as a login item, so it starts automatically when you log in. Turn this off with **Launch at login** in its menu. The login item points to the app where it was when it registered. If you move the app, open it once from its new location.
 
 The first launch asks for permission to control other apps' windows. HyprMac starts managing windows as soon as you grant it.
 
@@ -84,7 +86,7 @@ The first launch asks for permission to control other apps' windows. HyprMac sta
 
 1. Quit HyprMac from its menu. That puts every window back on screen and restores the Dock and ⌘Tab.
 2. Turn off **Launch at login** in the menu before you quit, or remove HyprMac in System Settings → General → Login Items.
-3. Delete the app.
+3. Delete `/Applications/HyprMac.app`.
 4. Optionally remove its data:
 
 ```bash
@@ -138,7 +140,7 @@ Sources/HyprMac/
   LaunchAtLogin.swift     registers the login item
   AX.swift                Accessibility and private API helpers
   DebugLog.swift          optional troubleshooting log
-build.sh                  builds and signs build/HyprMac.app
+build.sh                  builds, signs and installs HyprMac.app into /Applications
 ```
 
 ## License
